@@ -75,10 +75,14 @@ PDF ─► pages ─► paragraph chunks ─► SQLite docs.db ─┬─► FTS5
 | v1: in-Python BM25 | 13 (v1 set) | 0.85 | 0.92 | 0.87 | 0.80 |
 | v2: FTS5 BM25 + stemming | 13 (v1 set) | 0.92 | 1.00 | 0.96 | 1.00 |
 | v2: FTS5 BM25 + stemming | 25 | 0.80 | 0.92 | 0.86 | 0.88 |
-| v2: semantic (bge-small) | 25 | see CI | see CI | see CI | see CI |
-| v2: hybrid (RRF) | 25 | see CI | see CI | see CI | see CI |
+| v2: semantic (bge-small) | 25 | **0.92** | **1.00** | **0.95** | **1.00** |
+| v2: hybrid (RRF, default) | 25 | 0.88 | **1.00** | 0.94 | **1.00** |
 
-The semantic and hybrid rows come from the `retrieval-eval` CI job (job summary and `eval-results.json` artifact), because the embedding model is downloaded there. Keyword search still misses *"How many businesses does the buyout vehicle own?"* and *"What did the lender charge for forgiving the ratio violation?"*: no word in either question appears in the answer passage. That is the gap semantic search is meant to close.
+The semantic and hybrid rows come from the `retrieval-eval` CI job (see its job summary and the `eval-results.json` artifact), which downloads the embedding model and runs every mode on each push.
+
+What the numbers show:
+- **Keyword search misses two questions entirely:** *"How many businesses does the buyout vehicle own?"* and *"What did the lender charge for forgiving the ratio violation?"* share no words with their answer passages. Semantic and hybrid both find them (Hit@3 on paraphrases rises from 0.88 to 1.00).
+- **On this set, semantic alone is slightly ahead of hybrid at Hit@1** (0.92 vs 0.88). Hybrid remains the default because the keyword side protects exact terms that embeddings handle poorly: fund codes, amounts, rate names such as CORRA. The corpus is small (4 PDFs, 15 chunks), so a one-question difference is within noise. The eval exists so that choices like this can be re-checked as documents are added.
 
 ## Security
 
