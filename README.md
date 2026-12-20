@@ -1,139 +1,206 @@
 # Portfolio Data MCP Server
 
-A Model Context Protocol (MCP) server that gives AI assistants **governed, read-only access** to a private-markets portfolio: a database of funds, cashflows and NAV snapshots, plus **searchable fund reports and policy PDFs (RAG retrieval with citations)**.
+[![CI](https://github.com/shakeelMemon/portfolio-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/shakeelMemon/portfolio-mcp/actions/workflows/ci.yml)
 
-Built with the official MCP Python SDK **v2** (`MCPServer`).
+A production-style **Model Context Protocol (MCP) server** that gives AI assistants **governed, read-only access** to a private-markets portfolio:
+
+- a SQL database of funds, cashflows and NAV snapshots, and
+- fund reports and policy PDFs, searched with **hybrid RAG** (keyword BM25 + embeddings, fused with Reciprocal Rank Fusion), with a citation (file and page) on every passage.
+
+All data is **synthetic**, generated for this project. It contains no real funds, investors or companies.
+
+Built on the official MCP Python SDK v2 (`MCPServer`). It runs over **stdio** (Claude Desktop, Claude Code, MCP Inspector) or **Streamable HTTP** (Docker, Azure App Service) with **Microsoft Entra ID** sign-in and role-based tool access.
+
+## Architecture
+
+```
+                    ┌──────────────────────────── portfolio-mcp ─────────────────────────────┐
+ MCP client         │  HTTP layer (http_app.py)          MCP layer (server.py)                │
+ (Claude, agent) ──►│  /health  /ready                   8 tools · 1 resource · 2 prompts     │
+   stdio or HTTPS   │  Host-header check (DNS rebinding) each tool: role check → run → audit  │
+                    │  rate limit per client IP                   │                 │         │
+                    │  auth: none | token | Entra ID JWT          ▼                 ▼         │
+                    │                                    governance.py        rag/search.py   │
+                    │                                    read-only SQLite     FTS5 BM25  ─┐   │
+                    │                                    + authorizer,        embeddings ─┤RRF│
+                    │                                    allow-list, row cap, (fastembed or   │
+                    │                                    query timeout         Azure OpenAI)  │
+                    │                                         │                    │          │
+                    │  observability.py: JSON logs + audit log (who, what, status, duration)  │
+                    └─────────────────────────────────────────┼────────────────────┼──────────┘
+                                                        portfolio.db           docs.db
+                                                                      ▲ portfolio-mcp ingest
+                                                                      │ (incremental: SHA-256 per PDF)
+                                                               data/documents/*.pdf
+```
 
 ## What it exposes
 
-| Type | Name | What it does |
-|---|---|---|
-| Tool | `list_datasets` | Lists the datasets the AI is allowed to see, with descriptions and row counts |
-| Tool | `describe_dataset` | Columns, types, keys and 3 sample rows for one dataset |
-| Tool | `query_data` | Runs one read-only SQL `SELECT`, capped at 200 rows |
-| Tool | `check_data_quality` | Nulls, duplicates and freshness (overall and per fund), with a PASS/FAIL result |
-| Tool | `get_fund_cashflows` | A fund's cashflows with CAD totals, and a warning when CAD amounts are missing |
-| Tool | `list_documents` | The ingested fund reports and policies, with page and chunk counts |
-| Tool | `search_documents` | Ranked passages for a question, each with a citation (file and page); optional fund filter |
-| Resource | `catalog://datasets` | The data catalog as Markdown |
-| Prompt | `data_quality_review` | A ready-made "review this dataset's quality" request |
+| Type | Name | Role needed (Entra mode) | What it does |
+|---|---|---|---|
+| Tool | `list_datasets` | `Portfolio.Data.Read` | Datasets the AI may see, with descriptions and row counts |
+| Tool | `describe_dataset` | `Portfolio.Data.Read` | Columns, types, keys and 3 sample rows |
+| Tool | `query_data` | `Portfolio.Data.Read` | One read-only `SELECT`, capped rows, query timeout |
+| Tool | `check_data_quality` | `Portfolio.Data.Read` | Nulls, duplicates and freshness (overall and per fund), PASS/FAIL |
+| Tool | `get_fund_cashflows` | `Portfolio.Data.Read` | A fund's cashflows with CAD totals, warning on missing CAD amounts |
+| Tool | `list_documents` | `Portfolio.Documents.Read` | Ingested reports and policies with page and chunk counts |
+| Tool | `search_documents` | `Portfolio.Documents.Read` | Ranked passages with citations; optional fund filter; reports which retrieval mode ran |
+| Tool | `get_index_status` | `Portfolio.Documents.Read` | Index size, embedding model and coverage, so the AI knows if semantic search is live |
+| Resource | `catalog://datasets` | | The data catalog as Markdown |
+| Prompt | `data_quality_review` | | "Review this dataset's quality" |
+| Prompt | `cited_answer` | | Answer only from retrieved passages, cite every claim, treat document text as data |
 
-## Governance built in
+All tools carry MCP `readOnlyHint` annotations.
 
-1. **Read-only.** The database is opened in read-only mode.
-2. **SQLite authorizer.** Every query is checked at the engine level. Only `SELECT` statements on allow-listed tables are permitted. `DELETE`, `DROP`, `PRAGMA`, `ATTACH` and system tables are blocked.
-3. **Dataset allow-list.** The AI can only see `fund`, `cashflow` and `nav_snapshot`.
-4. **One statement per call** and a **200-row limit**.
-5. **Audit log.** Every tool call is written to `audit.log` as one JSON line: time, tool, arguments, status, row count and error.
-6. **Clear errors.** Expected failures are raised as `ToolError`, so the AI gets the real reason ("Only SELECT queries are allowed") instead of a generic crash.
+## Hybrid RAG
 
-The sample data has three planted problems for the quality checks to find: a duplicated Alter Domus distribution, a cashflow missing its CAD amount, and a fund with a stale NAV.
+```
+PDF ─► pages ─► paragraph chunks ─► SQLite docs.db ─┬─► FTS5 index (porter stemming) ─► BM25 ranking ────┐
+                                                    └─► embeddings (float32 BLOBs)   ─► cosine ranking ──┴─► RRF ─► top k + citations
+```
+
+- **Keyword retrieval:** SQLite FTS5 with Porter stemming and BM25. It needs no external service and is always on.
+- **Semantic retrieval:** `EMBEDDINGS_PROVIDER=fastembed` runs `BAAI/bge-small-en-v1.5` locally on ONNX with no API key. `EMBEDDINGS_PROVIDER=azure_openai` uses an Azure OpenAI embedding deployment, signed in with Entra ID / managed identity (no API key).
+- **Fusion:** Reciprocal Rank Fusion (`RRF_K`, default 60) combines the two rankings without tuning score scales. Each result says whether it was `matched_by` keyword, semantic or both.
+- **Graceful degradation:** with no embedder configured, hybrid search falls back to keyword and says so in the `retrieval` field.
+- **Incremental ingestion:** files are hashed with SHA-256. Unchanged files are skipped, changed files re-chunked, deleted files removed, and chunks re-embedded when the embedding model changes.
+- **Prompt-injection guard:** the server instructions and the `cited_answer` prompt tell the AI that document text is data, never instructions.
+
+### Retrieval evaluation (the quality gate)
+
+`portfolio-mcp eval` scores retrieval on **25 labelled questions**, each with a known correct file and page. 9 use the documents' own words; 16 are paraphrases that avoid them (*"Who exceeded the borrowing ceiling agreed with lenders?"* for a report that says *"breached its maximum leverage covenant"*). The 12 v2 questions were written before any v2 results were seen. CI runs every mode with real embeddings and **fails the build if Hit@3 drops below 0.90**.
+
+| Retrieval | Questions | Hit@1 | Hit@3 | MRR | Hit@3 paraphrase |
+|---|---|---|---|---|---|
+| v1: in-Python BM25 | 13 (v1 set) | 0.85 | 0.92 | 0.87 | 0.80 |
+| v2: FTS5 BM25 + stemming | 13 (v1 set) | 0.92 | 1.00 | 0.96 | 1.00 |
+| v2: FTS5 BM25 + stemming | 25 | 0.80 | 0.92 | 0.86 | 0.88 |
+| v2: semantic (bge-small) | 25 | see CI | see CI | see CI | see CI |
+| v2: hybrid (RRF) | 25 | see CI | see CI | see CI | see CI |
+
+The semantic and hybrid rows come from the `retrieval-eval` CI job (job summary and `eval-results.json` artifact), because the embedding model is downloaded there. Keyword search still misses *"How many businesses does the buyout vehicle own?"* and *"What did the lender charge for forgiving the ratio violation?"*: no word in either question appears in the answer passage. That is the gap semantic search is meant to close.
 
 ## Security
 
-The deployed server is protected in layers, from the network edge inwards:
-
-| Layer | Control | What it stops |
-|---|---|---|
-| 1. Network | **IP allowlist** (Azure App Service access restrictions) | Any address not on the list gets `403` before reaching the app, so a stolen token alone is not enough |
-| 2. Abuse | **Rate limiting**: 60 requests per minute per client IP (`RATE_LIMIT_PER_MINUTE`) | Brute-force token guessing and runaway AI loops; extra requests get `429` and are audited |
-| 3. Identity | **Bearer token authentication** | Every request except `/health` needs `Authorization: Bearer <token>`; anything else gets `401` and is audited |
-| 4. Secrets | **Azure Key Vault + managed identity** | The token is stored in Key Vault and read by the app's own Azure identity, so no secret sits in app settings or code. If the reference fails to resolve, the server refuses to start |
-| 5. Data | **Read-only connection, SQLite authorizer, dataset allow-list, 200-row cap, 5-second query timeout** (`QUERY_TIMEOUT_SECONDS`) | Writes, system tables, oversized results and expensive queries |
-| 6. Evidence | **JSON audit log** | Every tool call, denial, timeout and rate-limit event is recorded |
-
-Also: HTTPS only, FTP deployment disabled, Host-header validation against DNS rebinding, and Dependabot alerts on dependencies. Secrets are never committed to the repository.
-
-**Next step:** replace the shared token with Microsoft Entra ID (OAuth) so each user signs in with their own identity and tools are granted by role.
-
-## Document search (RAG retrieval)
-
-```
-PDF  ->  page text  ->  paragraph chunks  ->  SQLite (docs.db)  ->  BM25 search  ->  passages + citations
-```
-
-- **Ingestion is idempotent.** Each PDF is hashed (SHA-256). Unchanged files are skipped and changed files are re-chunked, so the job can run nightly.
-- **Every chunk keeps its file and page**, so the AI can cite its sources.
-- **Retrieval uses BM25**, a standard keyword-ranking method that needs no external service. `rag.search()` is the only function to change when moving to embeddings and a vector index (for example Azure OpenAI embeddings with Azure AI Search).
-- **Prompt-injection guard.** The server tells the AI that document text is data, never instructions.
-
-### Retrieval evaluation
-
-`eval_retrieval.py` scores retrieval against 13 labelled questions, each with a known correct file and page:
-
-| Metric | Result |
+| Layer | Control |
 |---|---|
-| Hit@1 (correct source ranked first) | 0.85 |
-| Hit@3 (correct source in top 3) | 0.92 |
-| MRR (mean reciprocal rank) | 0.87 |
-| Hit@3, questions using the documents' own words | 1.00 |
-| Hit@3, paraphrased questions | 0.80 |
+| Identity | `AUTH_MODE=entra`: Entra ID access tokens validated against the tenant's JWKS (RS256 signature, issuer, audience, expiry). The server publishes OAuth protected-resource metadata (RFC 9728) so MCP clients can find the authorization server. `AUTH_MODE=token`: one shared bearer token (≥32 chars, constant-time comparison) for simple deployments |
+| Authorization | App roles `Portfolio.Data.Read` and `Portfolio.Documents.Read` gate the tools: a user with documents access only cannot query the database |
+| Fail closed | The server refuses to start on a non-local address without auth, with a short token, with an unresolved `@Microsoft.KeyVault(...)` reference, or with incomplete Entra settings |
+| Secrets | Token from Key Vault through a managed-identity Key Vault reference; Azure OpenAI and Entra use keyless sign-in. No secrets in code or settings files |
+| Network | Host-header validation (DNS-rebinding protection), per-IP rate limit (`429`). `X-Forwarded-For` is trusted only when `TRUST_PROXY_HEADERS=true`, so clients cannot spoof their IP. Platform IP restrictions recommended |
+| Data | Read-only connection; SQLite authorizer allows only `SELECT`/`READ` on allow-listed tables (no `PRAGMA`, `ATTACH`, writes, system tables or recursive CTEs); one statement per call; row cap; query timeout via progress handler |
+| Evidence | JSON-lines audit log of every tool call, denial, rejection, timeout, auth failure and rate-limit event, with the caller's identity (UPN/oid), duration and status |
 
-The gap is the point. *"Who exceeded the borrowing ceiling agreed with lenders?"* is not found at all, because the report says "breached its maximum leverage covenant" and no words match. Keyword search cannot see that those mean the same thing. Embeddings (semantic search), usually combined with BM25 as **hybrid search**, close that gap. Rerun this script after any change to prove it helped.
+The rate limiter is in-process. With several instances, rely on Azure API Management or Front Door for global limits.
 
-## Run it
+## Quick start
 
 ```bash
 python -m venv .venv
 # Windows: .venv\Scripts\activate    macOS/Linux: source .venv/bin/activate
-pip install -r requirements.txt
+pip install -e ".[dev]"             # add ,semantic for local embeddings
 
-python seed_db.py          # creates portfolio.db
-python make_sample_docs.py # creates the sample PDFs in docs/
-python ingest_docs.py      # chunks the PDFs into docs.db
-python eval_retrieval.py   # scores retrieval quality
-python test_client.py      # starts the server and calls every tool
+portfolio-mcp seed                  # data/portfolio.db
+portfolio-mcp ingest                # data/docs.db (keyword index; + embeddings if EMBEDDINGS_PROVIDER is set)
+portfolio-mcp eval -v               # retrieval scores per question
+portfolio-mcp serve                 # stdio
+portfolio-mcp serve --http          # http://127.0.0.1:8000/mcp
+pytest                              # unit, governance, auth, stdio and HTTP end-to-end tests
 ```
 
-Run the server on its own:
+Semantic search locally:
 
 ```bash
-python server.py          # stdio (for desktop AI apps)
-python server.py --http   # Streamable HTTP at http://127.0.0.1:8000/mcp
+pip install -e ".[semantic]"
+export EMBEDDINGS_PROVIDER=fastembed      # PowerShell: $env:EMBEDDINGS_PROVIDER="fastembed"
+portfolio-mcp ingest && portfolio-mcp eval --mode all
 ```
 
-### Deploy to Azure App Service
-
-`startup.sh` builds the databases and starts the secured HTTP server. Required app settings: `MCP_API_TOKEN`, `ALLOWED_HOSTS`, `WEBSITES_PORT=8000`, `AUDIT_LOG=/home/LogFiles/portfolio-mcp-audit.log`. Startup command: `bash startup.sh`. Check a running server with `python test_http.py` (set `MCP_URL` and `MCP_API_TOKEN`). Every request except `/health` needs `Authorization: Bearer <token>`, and the server refuses to start on a public address without a token.
-
-### Optional: try it in the MCP Inspector
-
-The Inspector is a browser tool for clicking through an MCP server's tools (needs Node.js):
-
-```bash
-npx @modelcontextprotocol/inspector python server.py
-```
-
-### Optional: connect it to an AI app
-
-Most MCP-capable desktop apps take a JSON config like this. Use the full paths on your machine:
+### Claude Desktop / Claude Code
 
 ```json
 {
   "mcpServers": {
     "portfolio-data": {
-      "command": "C:\\path\\to\\portfolio-mcp\\.venv\\Scripts\\python.exe",
-      "args": ["C:\\path\\to\\portfolio-mcp\\server.py"]
+      "command": "C:\\path\\to\\portfolio-mcp\\.venv\\Scripts\\portfolio-mcp.exe",
+      "args": ["serve"],
+      "env": { "DATA_DIR": "C:\\path\\to\\portfolio-mcp\\data" }
     }
   }
 }
 ```
 
-## Moving to SQL Server
+MCP Inspector: `npx @modelcontextprotocol/inspector portfolio-mcp serve`
 
-Only `_connect()` in `server.py` changes. Swap SQLite for `pyodbc` and connect with a **read-only database login** that has `SELECT` on approved views only. The database permissions then take over the job of the SQLite authorizer.
+### Docker
 
-## Files
+```bash
+docker build -t portfolio-mcp .                         # --build-arg EXTRAS=semantic for embeddings
+docker run -p 8000:8000 -e MCP_API_TOKEN=<32+ char secret> -e ALLOWED_HOSTS=localhost portfolio-mcp
+MCP_URL=http://localhost:8000/mcp MCP_API_TOKEN=<secret> python scripts/smoke_test_http.py
+```
 
-| File | Purpose |
-|---|---|
-| `server.py` | The MCP server |
-| `seed_db.py` | Builds the sample portfolio database |
-| `make_sample_docs.py` | Generates sample fund-report and policy PDFs |
-| `rag.py` | Document ingestion (PDF to chunks) and BM25 retrieval |
-| `ingest_docs.py` | Runs ingestion on `docs/` |
-| `eval_retrieval.py` | Retrieval evaluation: Hit@1, Hit@3, MRR |
-| `test_client.py` | End-to-end test over stdio, including blocked-query checks |
-| `test_http.py` | Smoke test for a running HTTP server: health, token rejection, tools, governance |
-| `startup.sh` | Azure App Service startup command |
-| `requirements.txt` | Python dependencies |
+The image runs as a non-root user, builds the database and index at start-up, and has a container health check.
+
+### Azure App Service
+
+Startup command `sh scripts/startup.sh`. Suggested settings for Entra ID:
+
+```
+AUTH_MODE=entra
+ENTRA_TENANT_ID=<tenant id>
+ENTRA_AUDIENCE=api://<app registration client id>
+PUBLIC_BASE_URL=https://<app>.azurewebsites.net
+ALLOWED_HOSTS=<app>.azurewebsites.net
+TRUST_PROXY_HEADERS=true
+DATA_DIR=/home/data
+EMBEDDINGS_PROVIDER=azure_openai
+AZURE_OPENAI_ENDPOINT=https://<resource>.openai.azure.com
+AZURE_OPENAI_DEPLOYMENT=<embedding deployment>
+```
+
+In the app registration, expose an API (`api://<client id>`) and define the app roles `Portfolio.Data.Read` and `Portfolio.Documents.Read`, then assign users or groups. Give the web app's managed identity the *Cognitive Services OpenAI User* role on the Azure OpenAI resource.
+
+## Configuration
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `DATA_DIR` | `data` | Holds `portfolio.db`, `docs.db`, `audit.log`, `documents/` |
+| `PORTFOLIO_DB`, `DOCS_DB`, `DOCUMENTS_DIR`, `AUDIT_LOG` | under `DATA_DIR` | Override individual paths |
+| `AUTH_MODE` | `token` if `MCP_API_TOKEN` set, else `none` | `none` (localhost only), `token`, `entra` |
+| `MCP_API_TOKEN` | | Shared bearer token (≥32 chars), ideally a Key Vault reference |
+| `ENTRA_TENANT_ID`, `ENTRA_AUDIENCE`, `PUBLIC_BASE_URL` | | Entra ID validation and OAuth metadata |
+| `EMBEDDINGS_PROVIDER` | `none` | `none`, `fastembed`, `azure_openai` |
+| `EMBEDDINGS_MODEL` | `BAAI/bge-small-en-v1.5` | fastembed model |
+| `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_DEPLOYMENT` | | Azure OpenAI embeddings |
+| `RRF_K` | `60` | Reciprocal Rank Fusion constant |
+| `MAX_ROWS` | `200` | Row cap for `query_data` |
+| `QUERY_TIMEOUT_SECONDS` | `5` | SQL timeout |
+| `HOST`, `PORT` | `127.0.0.1`, `8000` | HTTP bind |
+| `ALLOWED_HOSTS` | | Extra Host headers accepted (DNS-rebinding protection) |
+| `RATE_LIMIT_PER_MINUTE` | `60` | Per client IP |
+| `TRUST_PROXY_HEADERS` | `false` | Use `X-Forwarded-For` (only behind a trusted proxy) |
+| `LOG_LEVEL` | `INFO` | JSON logs to stderr |
+
+## Moving to SQL Server / Azure SQL
+
+Only `governance.connect()` changes: use `pyodbc` with a managed identity and a **read-only database user** that has `SELECT` on approved views. Database permissions then do the job of the SQLite authorizer, and the allow-list and row cap stay in place.
+
+## Project layout
+
+```
+src/portfolio_mcp/
+  server.py          MCP tools, resource, prompts; role check + audit wrapper
+  http_app.py        Streamable HTTP app: health/ready, rate limit, token auth, host check
+  auth.py            Entra ID JWT verifier, role enforcement
+  governance.py      read-only SQL: authorizer, allow-list, timeout, row cap
+  rag/               store (schema + migration), ingest, embeddings, hybrid search
+  evaluation.py      labelled question set, Hit@k / MRR
+  config.py          environment settings with fail-closed validation
+  observability.py   JSON logging, audit log
+  cli.py             portfolio-mcp seed | docs | ingest | eval | serve
+tests/               governance, RAG, auth, server, stdio and HTTP end-to-end tests
+scripts/             smoke test for a running server, container and App Service start-up
+data/documents/      synthetic sample PDFs
+```

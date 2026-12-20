@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "portfolio-mcp"
+version = "2.0.0"
+description = "Governed MCP server for private-markets portfolio data with hybrid (keyword + semantic) document search"
+readme = "README.md"
+requires-python = ">=3.11"
+authors = [{ name = "shakeelMemon" }]
+dependencies = [
+    "mcp>=2.4,<3",
+    "pypdf>=5",
+    "numpy>=1.26",
+    "uvicorn>=0.30",
+    "pyjwt[crypto]>=2.8",
+]
+
+[project.optional-dependencies]
+semantic = ["fastembed>=0.5"]
+azure = ["openai>=1.40", "azure-identity>=1.17"]
+dev = ["pytest>=8", "pytest-cov>=5", "ruff>=0.6", "reportlab>=4"]
+
+[project.scripts]
+portfolio-mcp = "portfolio_mcp.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 132
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S"]
+ignore = ["S608"]  # SQL built from allow-listed identifiers only; user SQL goes through the authorizer
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101", "S104", "S105", "S106"]
+"scripts/*" = ["S101"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

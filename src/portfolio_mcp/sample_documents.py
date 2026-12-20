@@ -6,12 +6,6 @@ known pages, so retrieval can be evaluated against an answer key.
 
 from pathlib import Path
 
-from reportlab.lib.pagesizes import letter
-from reportlab.lib.styles import getSampleStyleSheet
-from reportlab.platypus import PageBreak, Paragraph, SimpleDocTemplate, Spacer
-
-DOCS_DIR = Path(__file__).parent / "docs"
-
 DOCUMENTS = {
     "PE-IV_Q2-2026_Quarterly_Report.pdf": (
         "Northbridge Private Equity IV - Q2 2026 Quarterly Report",
@@ -88,8 +82,14 @@ DOCUMENTS = {
 }
 
 
-def build(out_dir: Path = DOCS_DIR) -> None:
-    out_dir.mkdir(exist_ok=True)
+def build(out_dir: Path) -> list[Path]:
+    """Write the sample PDFs to out_dir (needs the 'dev' extra: reportlab)."""
+    from reportlab.lib.pagesizes import letter
+    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.platypus import PageBreak, Paragraph, SimpleDocTemplate, Spacer
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    written = []
     styles = getSampleStyleSheet()
     for filename, (title, pages) in DOCUMENTS.items():
         story = [Paragraph(title, styles["Title"]), Spacer(1, 12)]
@@ -99,8 +99,5 @@ def build(out_dir: Path = DOCS_DIR) -> None:
             for p in paragraphs:
                 story += [Paragraph(p, styles["BodyText"]), Spacer(1, 10)]
         SimpleDocTemplate(str(out_dir / filename), pagesize=letter, title=title).build(story)
-        print(f"Created docs/{filename}")
-
-
-if __name__ == "__main__":
-    build()
+        written.append(out_dir / filename)
+    return written

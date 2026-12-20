@@ -3,13 +3,12 @@
 Usage (PowerShell):
     $env:MCP_URL = "https://<your-app>.azurewebsites.net/mcp"
     $env:MCP_API_TOKEN = "<your token>"
-    python test_http.py
+    python scripts/smoke_test_http.py
 
 Defaults to http://127.0.0.1:8000/mcp when MCP_URL is not set.
 """
 
 import asyncio
-import json
 import os
 import sys
 
@@ -19,6 +18,7 @@ from mcp.client.streamable_http import create_mcp_http_client, streamable_http_c
 
 URL = os.environ.get("MCP_URL", "http://127.0.0.1:8000/mcp")
 TOKEN = os.environ.get("MCP_API_TOKEN", "")
+EXPECTED_TOOLS = 8
 
 
 async def main() -> int:
@@ -29,6 +29,10 @@ async def main() -> int:
     async with httpx.AsyncClient(timeout=30) as http:
         r = await http.get(f"{base}/health")
         print(f"[{'PASS' if r.status_code == 200 else 'FAIL'}] health        {r.status_code} {r.text}")
+        failures += r.status_code != 200
+
+        r = await http.get(f"{base}/ready")
+        print(f"[{'PASS' if r.status_code == 200 else 'FAIL'}] ready         {r.status_code} {r.text}")
         failures += r.status_code != 200
 
         # 2. A request without the token must be rejected
@@ -56,8 +60,8 @@ async def tool_checks() -> int:
     http_client = create_mcp_http_client(headers={"Authorization": f"Bearer {TOKEN}"})
     async with Client(streamable_http_client(URL, http_client=http_client)) as client:
         tools = [t.name for t in (await client.list_tools()).tools]
-        print(f"[{'PASS' if len(tools) == 7 else 'FAIL'}] list_tools    {len(tools)} tools: {', '.join(tools)}")
-        failures += len(tools) != 7
+        print(f"[{'PASS' if len(tools) == EXPECTED_TOOLS else 'FAIL'}] list_tools    {len(tools)} tools: {', '.join(tools)}")
+        failures += len(tools) != EXPECTED_TOOLS
 
         r = await client.call_tool("check_data_quality", {"dataset": "cashflow", "date_column": "cashflow_date"})
         status = r.structured_content["status"]
@@ -65,7 +69,8 @@ async def tool_checks() -> int:
 
         r = await client.call_tool("search_documents", {"query": "leverage covenant breach", "top_k": 1})
         top = r.structured_content["results"][0]["citation"]
-        print(f"[PASS] doc search    top hit -> {top['file']} page {top['page']}")
+        mode = r.structured_content["retrieval"]
+        print(f"[PASS] doc search    top hit -> {top['file']} page {top['page']} (retrieval: {mode})")
 
         r = await client.call_tool("query_data", {"sql": "DELETE FROM cashflow"})
         print(f"[{'PASS' if r.is_error else 'FAIL'}] governance    DELETE blocked: {r.is_error}")

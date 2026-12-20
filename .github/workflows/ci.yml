@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+      - run: pip install -e ".[dev]"
+      - run: ruff check .
+      - run: pytest -q --cov=portfolio_mcp --cov-report=term-missing
+
+  retrieval-eval:
+    # Real embeddings (BAAI/bge-small-en-v1.5 via fastembed). Fails the build if retrieval quality drops.
+    runs-on: ubuntu-latest
+    env:
+      DATA_DIR: ${{ github.workspace }}/data
+      EMBEDDINGS_PROVIDER: fastembed
+      FASTEMBED_CACHE_PATH: ${{ github.workspace }}/.fastembed
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - uses: actions/cache@v4
+        with:
+          path: .fastembed
+          key: fastembed-bge-small-en-v1.5
+      - run: pip install -e ".[semantic]"
+      - run: portfolio-mcp ingest
+      - name: Evaluate keyword vs semantic vs hybrid
+        run: portfolio-mcp eval --mode all -v --min-hit3 0.90 --json eval-results.json | tee eval.txt
+      - name: Job summary
+        if: always()
+        run: |
+          echo '## Retrieval evaluation' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          cat eval.txt >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: eval-results
+          path: eval-results.json
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t portfolio-mcp:ci .
+      - name: Container smoke test
+        run: |
+          TOKEN=$(python3 -c "import secrets; print(secrets.token_urlsafe(32))")
+          docker run -d --name mcp -p 8000:8000 -e MCP_API_TOKEN="$TOKEN" -e ALLOWED_HOSTS=127.0.0.1:8000 portfolio-mcp:ci
+          for i in $(seq 1 30); do curl -fs http://127.0.0.1:8000/ready && break; sleep 2; done
+          pip install -q -e .
+          MCP_URL=http://127.0.0.1:8000/mcp MCP_API_TOKEN="$TOKEN" python scripts/smoke_test_http.py
+      - if: failure()
+        run: docker logs mcp

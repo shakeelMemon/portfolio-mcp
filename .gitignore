@@ -1,6 +1,17 @@
-portfolio.db
-docs.db
+# generated at runtime
+data/*.db
+data/*.db-*
+data/audit.log
+*.db
 audit.log
+deploy.zip
+
+# python
 .venv/
 __pycache__/
-deploy.zip
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+eval-results.json

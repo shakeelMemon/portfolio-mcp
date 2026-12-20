@@ -8,10 +8,10 @@ check_data_quality tool has something real to find.
 import sqlite3
 from pathlib import Path
 
-DB_PATH = Path(__file__).parent / "portfolio.db"
 
-
-def seed(db_path: Path = DB_PATH) -> None:
+def seed(db_path: Path) -> None:
+    """(Re)create the sample portfolio database at db_path."""
+    db_path.parent.mkdir(parents=True, exist_ok=True)
     if db_path.exists():
         db_path.unlink()
     con = sqlite3.connect(db_path)
@@ -79,8 +79,3 @@ def seed(db_path: Path = DB_PATH) -> None:
 
     con.commit()
     con.close()
-    print(f"Created {db_path}")
-
-
-if __name__ == "__main__":
-    seed()
